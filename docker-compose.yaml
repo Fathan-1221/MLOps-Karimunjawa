@@ -1,88 +1,62 @@
-name: karimunjawa-mlops
-
-
-x-api-build: &api-build
-  build:
-    context: .
-    dockerfile: Dockerfile
-  image: karimunjawa-api:compose
-
 services:
   mlflow-server:
     build:
       context: .
       dockerfile: Dockerfile.mlflow
-    image: karimunjawa-mlflow:compose
-    command:
-      - mlflow
-      - server
-      - --host=0.0.0.0
-      - --port=5000
-      - --workers=1
-      # MLflow 3.x memvalidasi header Host; nama layanan harus didaftarkan
-      - --allowed-hosts=mlflow-server:5000,localhost:5000,127.0.0.1:5000,*.app.github.dev
-      - --backend-store-uri=sqlite:////mlflow/mlflow.db
-      - --artifacts-destination=/mlflow/artifacts
-      - --serve-artifacts
+    container_name: mlflow-server
+    user: "0:0"
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --backend-store-uri sqlite:////mlflow/data/mlflow.db
+      --default-artifact-root mlflow-artifacts:/
+      --artifacts-destination /mlflow/data/artifacts
+      --serve-artifacts
+      --workers 1
+      --allowed-hosts localhost:5000,127.0.0.1:5000,mlflow-server:5000
     ports:
       - "5000:5000"
     volumes:
-      - mlflow-data:/mlflow          # metadata (SQLite) dan artefak model bertahan saat kontainer dimatikan
-    networks:
-      - mlops-net
+      - mlflow-data:/mlflow/data
+      - ./models:/seed/models:ro
+      - ./src/seed_registry.py:/seed/seed_registry.py:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health')"]
       interval: 10s
       timeout: 5s
-      retries: 12
+      retries: 10
       start_period: 15s
-    restart: unless-stopped
     deploy:
       resources:
         limits:
           cpus: "1.0"
           memory: 2G
-        reservations:
-          cpus: "0.25"
-          memory: 256M
-
-  seed-registry:
-    <<: *api-build
-    command: ["python", "seed_registry.py"]
-    environment:
-      MLFLOW_TRACKING_URI: http://mlflow-server:5000
-    depends_on:
-      mlflow-server:
-        condition: service_healthy
+    restart: unless-stopped
     networks:
-      - mlops-net
-    restart: "no"
+      - ml-network
 
   api-service:
-    <<: *api-build
-    # Tanpa container_name dan dengan rentang port, supaya mudah direplikasi:
-    #   docker compose up -d --scale api-service=3
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: karimunjawa-api:1.0
+    container_name: karimunjawa-api
+    ports:
+      - "8000:8000"
     environment:
       MLFLOW_TRACKING_URI: http://mlflow-server:5000
-      MODEL_URI: models:/karimunjawa-kelayakan@production
-    ports:
-      - "8000-8010:8000"
     depends_on:
       mlflow-server:
         condition: service_healthy
-      seed-registry:
-        condition: service_completed_successfully
-    networks:
-      - mlops-net
-    restart: unless-stopped
     deploy:
       resources:
         limits:
-          cpus: "0.50"
-          memory: 768M
-        reservations:
-          cpus: "0.10"
-          memory: 256M
+          cpus: "1.0"
+          memory: 512M
+    restart: unless-stopped
+    networks:
+      - ml-network
 
   model-serving:
     image: karimunjawa-mlflow-model:1.0
@@ -96,24 +70,77 @@ services:
           memory: 1G
     restart: unless-stopped
     networks:
-      - mlops-net
+      - ml-network
 
-  load-balancer:
-    image: nginx:1.27-alpine
-    container_name: model-lb
+  inference-gateway:
+    build:
+      context: ./gateway
+    container_name: inference-gateway
     ports:
-      - "8080:80"
-    volumes:
-      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - "8080:8080"
     depends_on:
       - model-serving
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
     restart: unless-stopped
     networks:
-      - mlops-net
+      - ml-network
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - inference-gateway
+    restart: unless-stopped
+    networks:
+      - ml-network
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    networks:
+      - ml-network
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: cadvisor
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    restart: unless-stopped
+    networks:
+      - ml-network
 
 networks:
-  mlops-net:
+  ml-network:
     driver: bridge
 
 volumes:
   mlflow-data:
+  prometheus-data:
+  grafana-data:
