@@ -279,3 +279,36 @@ Menambah jumlah replika secara dinamis, tanpa mematikan layanan lain:
     docker compose up -d --scale model-serving=5
 
 Jumlah bawaan ada di `docker-compose.yaml` (`deploy.replicas: 3`). Hentikan sistem dengan `docker compose down`.
+
+
+
+## Monitoring dengan Prometheus dan Grafana(LK 11)
+
+Sistem ditambah empat layanan: `inference-gateway` (meneruskan permintaan ke 3 replika model secara bergantian dan mengekspos `/metrics`), `prometheus` (scrape tiap 5 detik, konfigurasi di `prometheus.yml`), `grafana`, dan `cadvisor` (CPU dan RAM kontainer). Gateway menggantikan `load-balancer` (nginx) dari LK-10.
+
+Jalankan:
+
+    docker compose up -d --build
+
+Alamat layanan:
+
+| Layanan | Alamat |
+|---|---|
+| Endpoint prediksi | `http://localhost:8080/invocations` |
+| Metrik gateway | `http://localhost:8080/metrics` |
+| Prometheus | `http://localhost:9090` |
+| Grafana | `http://localhost:3000` (admin / admin) |
+
+Sumber data Prometheus sudah terhubung otomatis lewat provisioning. Dashboard `Monitoring Model Karimunjawa` dibuat manual di Grafana dan memuat throughput, distribusi trafik per replika, proporsi prediksi Tidak Layak, serta rata-rata fitur input (`wind_speed`, `pressure_drop_3h`).
+
+### Metrik utama
+
+| Panel | PromQL |
+|---|---|
+| Throughput (req/s) | `sum(rate(model_requests_total[1m]))` |
+| Distribusi trafik per replika | `sum by (replica) (rate(model_requests_total[1m]))` |
+| Proporsi prediksi Tidak Layak | `sum(rate(model_predictions_total{label="Tidak Layak"}[1m])) / sum(rate(model_predictions_total[1m]))` |
+| Rata-rata wind_speed input | `sum(rate(input_wind_speed_sum[1m])) / sum(rate(input_wind_speed_count[1m]))` |
+| Rata-rata pressure_drop_3h input | `sum(rate(input_pressure_drop_3h_shifted_sum[1m])) / sum(rate(input_pressure_drop_3h_shifted_count[1m])) - 2` |
+
+Catatan: nilai `pressure_drop_3h` dicatat gateway dengan offset +2 (metrik `input_pressure_drop_3h_shifted`) karena `prometheus_client` tidak
